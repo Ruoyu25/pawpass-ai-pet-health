@@ -30,6 +30,9 @@ def image_bytes():
 
 class PawPassTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict("os.environ", {
+            "PAWPASS_DEMO": "0", "PAWPASS_PUBLIC_DEMO": "0", "HF_SPACE_HOST": "", "SPACE_HOST": "",
+        }))
         self.folder = self.enterContext(tempfile.TemporaryDirectory())
         self.db = Path(self.folder) / "records.sqlite3"
         self.client = self.enterContext(TestClient(
@@ -105,6 +108,64 @@ class PawPassTests(unittest.TestCase):
     def test_mutations_are_same_origin(self):
         self.assertEqual(self.client.post("/api/pets", json=PET, headers={"Origin": "https://example.test"}).status_code, 403)
         self.assertEqual(self.client.post("/api/pets", json=PET, headers={"Origin": "http://localhost"}).status_code, 201)
+
+    def test_public_demo_reseeds_and_never_exposes_the_local_database(self):
+        self.add_pet(name="Local test pet")
+        host = "owner-pawpass-test.hf.space"
+        custom_host = "pawpass.example"
+        with patch.dict("os.environ", {
+            "HF_SPACE_HOST": f"{host}, {custom_host}",
+        }):
+            demo_app = create_app(self.db, gemini_key="test-key", serve_frontend=False)
+        previous_path = None
+        for _ in range(2):
+            with TestClient(demo_app, base_url=f"https://{host}") as client:
+                current_path = demo_app.state.public_database
+                self.assertNotEqual(current_path, previous_path)
+                previous_path = current_path
+                health = client.get("/api/health").json()
+                self.assertTrue(health["public_demo"])
+                self.assertFalse(health["extraction_enabled"])
+                self.assertEqual(client.get("/api/health", headers={"Host": custom_host}).status_code, 200)
+                for workspace in ("personal", "demo"):
+                    data = client.get("/api/dashboard", headers={"X-PawPass-Workspace": workspace}).json()
+                    self.assertEqual([pet["name"] for pet in data["pets"]], ["Milo", "Luna", "Cooper"])
+                    rabies = next(record for record in data["pets"][0]["records"] if record["vaccine"] == "Rabies")
+                    self.assertEqual(rabies["due_on"], (date.today() + timedelta(days=5)).isoformat())
+                self.assertEqual(client.post("/api/pets", json=PET).status_code, 403)
+                self.assertEqual(client.delete("/api/pets/1/vaccinations/1").status_code, 403)
+                self.assertEqual(client.post("/api/extract", content=image_bytes()).status_code, 403)
+                self.assertEqual(client.get("/api/health", headers={"Host": "untrusted.example"}).status_code, 400)
+            self.assertFalse(current_path.exists())
+
+    def test_space_host_compatibility_variable_enables_public_demo(self):
+        host = "owner-legacy-pawpass.hf.space"
+        with patch.dict("os.environ", {"SPACE_HOST": host}):
+            demo_app = create_app(self.db, gemini_key="test-key", serve_frontend=False)
+        with TestClient(demo_app, base_url=f"https://{host}") as client:
+            health = client.get("/api/health").json()
+            self.assertTrue(health["public_demo"])
+            self.assertFalse(health["extraction_enabled"])
+            self.assertEqual(client.post("/api/extract").status_code, 403)
+
+    def test_vite_assets_and_spa_fallback_preserve_api_responses(self):
+        root = Path(self.folder)
+        assets = root / "frontend" / "dist" / "assets"
+        assets.mkdir(parents=True)
+        (assets.parent / "index.html").write_text("<html>Test app</html>")
+        (assets / "main.js").write_text("console.log('test app')")
+        with patch("app.HERE", root / "backend"):
+            built_app = create_app(self.db, gemini_key="")
+        with TestClient(built_app, base_url="http://localhost") as client:
+            self.assertEqual(client.get("/").text, "<html>Test app</html>")
+            self.assertEqual(client.get("/portfolio/dashboard").text, "<html>Test app</html>")
+            self.assertEqual(client.head("/portfolio/dashboard").status_code, 200)
+            self.assertEqual(client.get("/assets/main.js").text, "console.log('test app')")
+            self.assertEqual(client.get("/assets/missing.js").status_code, 404)
+            self.assertEqual(client.get("/missing.js").status_code, 404)
+            self.assertEqual(client.get("/api/missing").status_code, 404)
+            self.assertEqual(client.get("/api/missing").json()["detail"], "Not Found")
+            self.assertEqual(client.post("/api/pets", json=PET).status_code, 201)
 
     def test_gemini_unavailable_allows_manual_entry(self):
         response = self.client.post("/api/extract", headers={"Content-Type": "image/png"}, content=image_bytes())

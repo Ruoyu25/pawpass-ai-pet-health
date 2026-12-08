@@ -4,6 +4,7 @@ import sqlite3
 from contextlib import asynccontextmanager, closing
 from datetime import date, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Annotated, Literal
 
 from dotenv import load_dotenv
@@ -184,17 +185,28 @@ def create_app(
     demo_path: Path | None = None,
     gemini_key: str | None = None,
     serve_frontend: bool = True,
+    public_demo: bool | None = None,
 ) -> FastAPI:
+    space_host_env = os.getenv("HF_SPACE_HOST") or os.getenv("SPACE_HOST", "")
+    space_hosts = [host for host in map(str.strip, space_host_env.split(",")) if host]
+    if public_demo is None:
+        public_demo = bool(space_hosts) or os.getenv("PAWPASS_PUBLIC_DEMO") == "1"
     db_path = db_path or Path(os.getenv("PAWPASS_DB", str(HERE.parent / "data" / "pawpass.sqlite3")))
     if demo_path is None and os.getenv("PAWPASS_DEMO") == "1":
         demo_path = db_path.with_name(f"{db_path.stem}.demo.sqlite3")
-    key = (gemini_key if gemini_key is not None else os.getenv("GEMINI_API_KEY", "")).strip()
+    key = "" if public_demo else (gemini_key if gemini_key is not None else os.getenv("GEMINI_API_KEY", "")).strip()
     model = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", model):
+    if not public_demo and not re.fullmatch(r"[A-Za-z0-9._-]+", model):
         raise ValueError("GEMINI_MODEL must be a model ID, without the models/ prefix.")
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        if public_demo:
+            with TemporaryDirectory(prefix="pawpass-demo-") as directory:
+                _app.state.public_database = Path(directory) / "demo.sqlite3"
+                initialize(_app.state.public_database, demo=True)
+                yield
+            return
         initialize(db_path)
         if demo_path is not None:
             if demo_path.resolve() == db_path.resolve():
@@ -204,14 +216,20 @@ def create_app(
 
     app = FastAPI(title="PawPass API", version="1.0.0", lifespan=lifespan)
 
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
+    allowed_hosts = ["localhost", "127.0.0.1"]
+    if public_demo:
+        allowed_hosts.extend(space_hosts)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
 
     @app.middleware("http")
     async def api_headers(request: Request, call_next):
-        if request.url.path.startswith("/api/"):
-            origin = request.headers.get("origin")
-            if request.method not in {"GET", "HEAD", "OPTIONS"} and origin and origin != str(request.base_url).rstrip("/"):
-                return JSONResponse({"detail": "This request must come from the PawPass app."}, status_code=403)
+        if request.url.path == "/api" or request.url.path.startswith("/api/"):
+            if request.method not in {"GET", "HEAD", "OPTIONS"}:
+                if public_demo:
+                    return JSONResponse({"detail": "The public demo is read-only."}, status_code=403)
+                origin = request.headers.get("origin")
+                if origin and origin != str(request.base_url).rstrip("/"):
+                    return JSONResponse({"detail": "This request must come from the PawPass app."}, status_code=403)
             response = await call_next(request)
             response.headers["Cache-Control"] = "no-store"
             response.headers["X-Content-Type-Options"] = "nosniff"
@@ -232,16 +250,22 @@ def create_app(
         raise exc
 
     def database(workspace: Annotated[Literal["personal", "demo"], Header(alias="X-PawPass-Workspace")] = "personal"):
-        if workspace == "demo" and demo_path is None:
+        path = demo_path if workspace == "demo" else db_path
+        if public_demo:
+            path = app.state.public_database
+        if path is None:
             raise HTTPException(404, "The demo workspace is unavailable.")
-        with closing(connect(demo_path if workspace == "demo" else db_path)) as connection:
+        with closing(connect(path)) as connection:
             yield connection
 
     DB = Annotated[sqlite3.Connection, Depends(database)]
 
     @app.get("/api/health")
     def health():
-        return {"status": "ok", "demo_enabled": demo_path is not None, "extraction_enabled": bool(key)}
+        return {
+            "status": "ok", "demo_enabled": public_demo or demo_path is not None,
+            "public_demo": public_demo, "extraction_enabled": bool(key),
+        }
 
     @app.get("/api/dashboard")
     def dashboard(db: DB):
@@ -343,13 +367,15 @@ def create_app(
     if serve_frontend:
         dist = HERE.parent / "frontend" / "dist"
         if (dist / "index.html").is_file():
-            @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
-            def frontend():
-                return FileResponse(dist / "index.html", headers={"Cache-Control": "no-cache"})
-
             for directory in ("assets", "images"):
                 if (dist / directory).is_dir():
                     app.mount(f"/{directory}", StaticFiles(directory=dist / directory))
+
+            @app.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+            def frontend(path: str):
+                if path.partition("/")[0] == "api" or "." in path.rsplit("/", 1)[-1]:
+                    raise HTTPException(404, "Not Found")
+                return FileResponse(dist / "index.html", headers={"Cache-Control": "no-cache"})
 
     return app
 
