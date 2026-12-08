@@ -14,7 +14,7 @@ import type { Pet, Vaccination, Workspace } from './types';
 type View = 'dashboard' | 'pets' | 'records';
 type Filter = 'all' | 'upcoming' | 'overdue' | 'attention';
 type Mode = 'scan' | 'manual';
-type Health = { demo_enabled: boolean; extraction_enabled: boolean };
+type Health = { demo_enabled: boolean; extraction_enabled: boolean; public_demo: boolean };
 type Dialog =
   | { kind: 'pet'; pet?: Pet; continueWith?: Mode }
   | { kind: 'add'; petId?: number; mode: Mode }
@@ -89,16 +89,16 @@ function ReminderList({ reminders, open, seeAll }: {
 }
 
 function VaccinationCard({ pet, record, reminder, edit, remove }: {
-  pet: Pet; record: Vaccination; reminder?: Reminder; edit: () => void; remove: () => void;
+  pet: Pet; record: Vaccination; reminder?: Reminder; edit?: () => void; remove?: () => void;
 }) {
   return <article className="record-card">
     <div className="record-top">
       <span className="record-icon"><Syringe size={21} /></span>
       <div><h3>{record.vaccine}</h3><p>{pet.name} · {pet.species}</p></div>
-      <div className="record-tools">
+      {edit && remove && <div className="record-tools">
         <button className="icon-button" aria-label={'Edit ' + record.vaccine + ' for ' + pet.name} onClick={edit}><Pencil size={16} /></button>
         <button className="icon-button delete-icon" aria-label={'Delete ' + record.vaccine + ' for ' + pet.name} onClick={remove}><Trash2 size={16} /></button>
-      </div>
+      </div>}
     </div>
     <dl className="record-details">
       <div><dt>Date given</dt><dd>{formatDate(record.given_on)}</dd></div>
@@ -128,6 +128,8 @@ export function App() {
   const [toast, setToast] = useState('');
   const [today, setToday] = useState(localDate);
   const main = useRef<HTMLElement>(null);
+  const publicDemo = health?.public_demo === true;
+  const isDemo = publicDemo || workspace === 'demo';
 
   useEffect(() => {
     const controller = new AbortController();
@@ -141,7 +143,7 @@ export function App() {
         switchWorkspace('personal');
         return;
       }
-      const data = await api<{ pets: Pet[] }>('/dashboard', workspace, { signal });
+      const data = await api<{ pets: Pet[] }>('/dashboard', status.public_demo ? 'demo' : workspace, { signal });
       if (!signal.aborted) {
         setPets(data.pets);
         setLoading(false);
@@ -238,11 +240,11 @@ export function App() {
       </nav>
       <div className="workspace">
         <div className="workspace-info">
-          <span className="workspace-icon">{workspace === 'demo' ? <FlaskConical size={17} /> : <ShieldCheck size={18} />}</span>
-          <div><strong>{workspace === 'demo' ? 'Demo workspace' : 'Personal workspace'}</strong>
-            <small>{workspace === 'demo' ? 'Fictional sample records' : 'Records saved locally'}</small></div>
+          <span className="workspace-icon">{isDemo ? <FlaskConical size={17} /> : <ShieldCheck size={18} />}</span>
+          <div><strong>{publicDemo ? 'Public demo' : isDemo ? 'Demo workspace' : 'Personal workspace'}</strong>
+            <small>{isDemo ? 'Fictional sample records' : 'Records saved locally'}</small></div>
         </div>
-        {health?.demo_enabled && <button className="workspace-switch" disabled={loading}
+        {!publicDemo && health?.demo_enabled && <button className="workspace-switch" disabled={loading}
           onClick={() => switchWorkspace(workspace === 'demo' ? 'personal' : 'demo')}>
           <ArrowDownUp size={13} />{workspace === 'demo' ? 'Switch to personal' : 'Open demo'}
         </button>}
@@ -254,11 +256,14 @@ export function App() {
         <div className="location"><CurrentIcon size={18} /><span>{currentNav.title}</span></div>
         <div className="top-actions">
           <span className="today"><CalendarDays size={16} />{formatDate(today)}</span>
-          <button className="button primary" onClick={() => startRecord('scan', petFilter)} disabled={!ready}><ScanLine size={17} />Scan booklet</button>
+          {!publicDemo && <button className="button primary" onClick={() => startRecord('scan', petFilter)} disabled={!ready}><ScanLine size={17} />Scan booklet</button>}
         </div>
       </header>
 
       <main id="main-content" ref={main} tabIndex={-1} className="content">
+        {publicDemo && <p className="demo-notice">
+          <strong>Public, read-only demo.</strong> All records are fictional. Saving and photo uploads are disabled. Use a local copy for data entry.
+        </p>}
         {loading ? <div className="load-state" role="status"><LoaderCircle className="spin" size={23} />Loading PawPass…</div>
           : error ? <div role="alert"><Empty title="PawPass could not load" description={error}
             action={<button className="button primary" onClick={() => setRetry(value => value + 1)}>Try again</button>} /></div>
@@ -268,7 +273,9 @@ export function App() {
               <div className="hero-copy">
                 <h1 id="hero-title">A healthier pack,<br /> one record at a time.</h1>
                 <p>Track vaccinations and stay ahead of your pets’ next doses.</p>
-                <button className="button primary" onClick={() => startRecord('manual')}><Plus size={18} />Add vaccination</button>
+                {publicDemo
+                  ? <button className="button primary" onClick={() => navigate('records')}>Browse vaccinations <ArrowRight size={17} /></button>
+                  : <button className="button primary" onClick={() => startRecord('manual')}><Plus size={18} />Add vaccination</button>}
               </div>
             </section>
             <div className="stats" aria-label="Vaccination summary">
@@ -287,14 +294,15 @@ export function App() {
               <section aria-labelledby="dashboard-pets">
                 <div className="section-heading">
                   <div><h2 id="dashboard-pets">My pets</h2><p>Vaccination cards for every pet</p></div>
-                  <button className="button secondary" onClick={() => setDialog({ kind: 'pet' })}><Plus size={16} />Add pet</button>
+                  {!publicDemo && <button className="button secondary" onClick={() => setDialog({ kind: 'pet' })}><Plus size={16} />Add pet</button>}
                 </div>
                 {pets.length ? <>
                   <div className="pet-grid">{pets.slice(0, 3).map(item =>
                     <PetCard key={item.id} pet={item} today={today} open={() => navigate('records', item.id)} />)}</div>
                   {pets.length > 3 && <button className="text-button more-pets" onClick={() => navigate('pets')}>View all {pets.length} pets <ArrowRight size={15} /></button>}
-                </> : <Empty title="Add your first pet" description="Create a profile to start saving vaccinations."
-                  action={<button className="button primary" onClick={() => setDialog({ kind: 'pet' })}><Plus size={16} />Add pet</button>} />}
+                </> : <Empty title={publicDemo ? 'No demo pets' : 'Add your first pet'}
+                  description={publicDemo ? 'No fictional profiles are available.' : 'Create a profile to start saving vaccinations.'}
+                  action={!publicDemo && <button className="button primary" onClick={() => setDialog({ kind: 'pet' })}><Plus size={16} />Add pet</button>} />}
               </section>
               <section aria-labelledby="dashboard-reminders">
                 <div className="section-heading">
@@ -302,14 +310,15 @@ export function App() {
                   <span className="section-icon"><Bell size={17} /></span>
                 </div>
                 <ReminderList reminders={reminders}
-                  open={item => setDialog({ kind: 'edit', pet: item.pet, record: item.record })}
+                  open={item => publicDemo ? navigate('records', item.pet.id, item.status)
+                    : setDialog({ kind: 'edit', pet: item.pet, record: item.record })}
                   seeAll={() => navigate('records', undefined, 'attention')} />
               </section>
             </div>
           </> : view === 'pets' ? <>
             <div className="page-heading">
               <div><h1>My pets</h1><p>Open a profile to see its vaccination history.</p></div>
-              <button className="button primary" onClick={() => setDialog({ kind: 'pet' })}><Plus size={17} />Add pet</button>
+              {!publicDemo && <button className="button primary" onClick={() => setDialog({ kind: 'pet' })}><Plus size={17} />Add pet</button>}
             </div>
             {pets.length ? <div className="pet-grid all-pets">{pets.map(item =>
               <PetCard key={item.id} pet={item} today={today} open={() => navigate('records', item.id)} />)}</div>
@@ -324,10 +333,10 @@ export function App() {
                   <p>{pet ? pet.species + ' · Born ' + formatDate(pet.born_on) : 'Review vaccination records and due dates across your pets.'}</p>
                 </div>
               </div>
-              <div className="heading-actions">
+              {!publicDemo && <div className="heading-actions">
                 {pet && <button className="button secondary" onClick={() => setDialog({ kind: 'pet', pet })}><Pencil size={16} />Edit pet</button>}
                 <button className="button primary" onClick={() => startRecord('manual', petFilter)}><Plus size={17} />Add vaccination</button>
-              </div>
+              </div>}
             </div>
             {pets.length > 0 && <div className="record-filters">
               <label>Pet<select value={petFilter ?? ''} onChange={event => setPetFilter(event.target.value ? +event.target.value : undefined)}>
@@ -341,15 +350,17 @@ export function App() {
             </div>}
             {displayRecords.length ? <div className="record-grid">{displayRecords.map(({ pet: owner, record }) =>
               <VaccinationCard key={record.id} pet={owner} record={record} reminder={reminderById.get(record.id)}
-                edit={() => setDialog({ kind: 'edit', pet: owner, record })}
-                remove={() => setDialog({ kind: 'delete', pet: owner, record })} />)}</div>
+                edit={publicDemo ? undefined : () => setDialog({ kind: 'edit', pet: owner, record })}
+                remove={publicDemo ? undefined : () => setDialog({ kind: 'delete', pet: owner, record })} />)}</div>
               : <Empty title={filter === 'all' ? 'No vaccinations yet' : 'No matching reminders'}
-                description={filter === 'all' ? 'Scan a booklet or add a record manually.' : 'Choose another status or view all records.'}
+                description={filter === 'all'
+                  ? publicDemo ? 'No sample vaccinations are available for this pet.' : 'Scan a booklet or add a record manually.'
+                  : 'Choose another status or view all records.'}
                 action={filter === 'all'
-                  ? <button className="button secondary" onClick={() => startRecord('scan', petFilter)}><ScanLine size={16} />Scan booklet</button>
+                  ? !publicDemo && <button className="button secondary" onClick={() => startRecord('scan', petFilter)}><ScanLine size={16} />Scan booklet</button>
                   : <button className="button secondary" onClick={() => setFilter('all')}>View all records</button>} />}
           </>}
-        {ready && view === 'dashboard' && pets.length > 0 && <div className="bottom-note">
+        {ready && !publicDemo && view === 'dashboard' && pets.length > 0 && <div className="bottom-note">
           <ClipboardPlus size={17} /><span>Have a paper vaccination booklet?</span>
           <button className="text-button" onClick={() => startRecord('scan')}>Scan a page <ArrowRight size={14} /></button>
         </div>}
